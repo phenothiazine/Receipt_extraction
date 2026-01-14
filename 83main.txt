@@ -1,0 +1,354 @@
+import os
+import json
+import base64
+import requests
+import re
+import time
+from tqdm import tqdm
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+# --- 1. 依赖库 ---
+try:
+    from json_repair import repair_json
+
+    HAS_JSON_REPAIR = True
+except ImportError:
+    HAS_JSON_REPAIR = False
+    print("【建议】运行 pip install json_repair 以提升稳定性")
+
+# --- 2. 配置 ---
+OCR_API_URL = "http://192.168.24.220:31998/v1/services/ocr"
+LLM_API_URL = "http://192.168.24.222:31998/v1/chat/completions"
+LLM_MODEL = "qwen3-14b-910b-bf16"
+IMAGE_FOLDER = "./receipt"
+OUTPUT_FILE = "extraction_results.json"
+MAX_RETRIES = 3
+MAX_WORKERS = 4
+
+session = requests.Session()
+session.headers.update({
+    'User-Agent': 'PostmanRuntime-ApipostRuntime/1.1.0',
+    'Connection': 'keep-alive',
+    'Content-Type': 'application/json'
+})
+
+
+def natural_sort_key(s):
+    return [int(text) if text.isdigit() else text.lower()
+            for text in re.split(r'(\d+)', s)]
+
+
+def encode_image_to_base64(image_path):
+    with open(image_path, "rb") as image_file:
+        return base64.b64encode(image_file.read()).decode('utf-8')
+
+
+def clean_ocr_text(ocr_json):
+    lines = []
+    try:
+        if isinstance(ocr_json, dict):
+            if "rec_text" in ocr_json: return "\n".join(ocr_json["rec_text"])
+            for val in ocr_json.values(): lines.append(clean_ocr_text(val))
+        elif isinstance(ocr_json, list):
+            for item in ocr_json:
+                if isinstance(item, list) and len(item) >= 2:
+                    val = item[1]
+                    if isinstance(val, (list, tuple)):
+                        lines.append(str(val[0]))
+                    else:
+                        lines.append(clean_ocr_text(item))
+                elif isinstance(item, str):
+                    lines.append(item)
+                else:
+                    lines.append(clean_ocr_text(item))
+        elif isinstance(ocr_json, str):
+            return ocr_json
+        return "\n".join([line for line in lines if line.strip()])
+    except:
+        return str(ocr_json)[:3000]
+
+
+def clean_currency_field(value):
+    if value is None: return ""
+    s = str(value).strip()
+    s = s.replace('￥', '').replace('¥', '').replace('元', '').replace(',', '')
+    return s
+
+
+def call_ocr_api(image_base64):
+    for _ in range(3):
+        try:
+            resp = requests.post(OCR_API_URL, json={"model_name": "pp-ocrv5", "image": image_base64}, timeout=30)
+            if resp.status_code == 200:
+                return clean_ocr_text(resp.json())
+        except:
+            time.sleep(1)
+    return ""
+
+
+def call_llm_api(ocr_text, filename):
+    # --- Prompt 继承自上一个版本，仅针对 Quantity 做增强 ---
+    system_prompt = """你是一个发票明细提取专家。
+    任务：提取发票中的【所有】有效商品明细行。
+
+    【输出格式】：
+    必须输出 JSON 列表: [{"item_name": "...", "quantity": "...", "unit": "...", "unit_price": "...", "total_amount": "..."}]
+
+    【关键规则 - 请严格遵守】：
+     1. unit (单位):
+       - 【严禁脑补】！如果图片上没有明确写出“个”、“台”、“次”等字样，必须填空字符串 ""。
+       - 即使你觉得应该是“次”或“件”，只要图上没写，就绝不能填！
+       - 严禁填数字或金额。
+
+    2. total_amount (价税合计):
+       - 【重要】必须提取发票底部的“价税合计(小写)”总金额。
+       - 不管发票有几行商品，每一行的这个字段都必须填这张发票的【总合计】。
+       - 严禁填单行金额。
+
+    3. quantity (数量):
+       - 必须是正数。如果是汽油/液体，可以是小数。
+       - 严禁提取百分数（如 13% 是税率）。
+       - 严禁提取金额（如 166.42 是金额）。
+       - 【重要】如果找不到明确的“数量”列，或者数量不清晰，请默认为 "1"。不要把单价填进去。
+
+    4. item_name (货物名称):
+       - 提取完整名称，保留星号(*)。
+
+    5. unit_price (单价):
+       - 对应“单价”列。保留原有精度。
+
+    【One-Shot 示例 (多商品场景)】：
+    输入OCR:
+    "*商品A*  数量:1  单价:100  金额:100
+     *商品B*          单价:50   金额:100
+     价税合计(大写):贰佰元  (小写)¥200.00"
+
+    正确输出:
+    [
+      {"item_name": "*商品A*", "quantity": "1", "unit": "件", "unit_price": "100", "total_amount": "200.00"},
+      {"item_name": "*商品B*", "quantity": "1", "unit": "", "unit_price": "50", "total_amount": "200.00"}
+    ]
+    (注意：商品B没写数量，默认为1；total_amount 都是 200.00，即发票总额)
+
+    请一步步思考，然后输出 JSON。
+    """
+
+    if len(ocr_text) > 5000: ocr_text = ocr_text[:5000] + "..."
+
+    payload = {
+        "model": LLM_MODEL,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": f"File:{filename}\nOCR:\n{ocr_text}\n\nJSON Output:"}
+        ],
+        "temperature": 0.1,
+        "max_tokens": 4096,
+        "stream": False
+    }
+
+    try:
+        # 保持 240s 超时，减少 FAILED
+        resp = requests.post(LLM_API_URL, json=payload, timeout=240)
+        if resp.status_code != 200: return None
+
+        res_json = resp.json()
+
+        # 兼容两种格式：直接返回 或 包裹在 data 里
+        if 'choices' in res_json:
+            choices = res_json['choices']
+        elif 'data' in res_json and 'choices' in res_json['data']:
+            choices = res_json['data']['choices']
+        else:
+            return None  # 结构不对，视为失败
+
+        content = choices[0]['message']['content']
+        content = re.sub(r'<think>.*?(?:</think>|$)', '', content, flags=re.DOTALL).strip()
+        content = content.replace("```json", "").replace("```", "").strip()
+
+        start = content.find('[')
+        if start == -1:
+            start = content.find('{')
+            if start == -1: return None
+
+        json_str = content[start:]
+
+        try:
+            parsed = None
+            if HAS_JSON_REPAIR:
+                parsed = repair_json(json_str, return_objects=True)
+            else:
+                parsed = json.loads(json_str)
+
+            if isinstance(parsed, dict):
+                return [parsed]
+            elif isinstance(parsed, list):
+                return parsed
+            return None
+        except:
+            objects = re.findall(r'\{[^{}]+\}', json_str)
+            recovered = []
+            for s in objects:
+                try:
+                    obj = repair_json(s, return_objects=True) if HAS_JSON_REPAIR else json.loads(s)
+                    if isinstance(obj, dict): recovered.append(obj)
+                except:
+                    pass
+            return recovered if recovered else None
+    except:
+        return None
+
+
+def process_single_file(filename):
+    img_path = os.path.join(IMAGE_FOLDER, filename)
+
+    ocr_text = call_ocr_api(encode_image_to_base64(img_path))
+    if not ocr_text: return []
+
+    data_list = None
+    start_time = time.time()
+
+    for attempt in range(MAX_RETRIES):
+        data_list = call_llm_api(ocr_text, filename)
+        if data_list and isinstance(data_list, list) and len(data_list) > 0:
+            break
+        time.sleep(1)
+
+    end_time = time.time()
+    duration = f"{round(end_time - start_time, 2)}s"
+
+    if not data_list:
+        return [{
+            "filename": filename,
+            "item_name": "EXTRACTION_FAILED",
+            "quantity": "", "unit": "", "unit_price": "", "total_amount": "",
+            "processing_time": "failed"
+        }]
+
+    processed_items = []
+    seen_items = set()
+
+    for item in data_list:
+        if not isinstance(item, dict): continue
+
+        item_name = str(item.get("item_name", "")).strip()
+        quantity = clean_currency_field(item.get("quantity", ""))
+        unit_price = clean_currency_field(item.get("unit_price", ""))
+        total_amount = clean_currency_field(item.get("total_amount", ""))
+        unit = str(item.get("unit", "")).strip()
+
+        # --- Python 强逻辑清洗 ---
+
+        if not item_name or item_name in ["小写", "合计", "税额", "税率", "金额", "折扣"]:
+            continue
+
+        # 1. 数量基础清洗
+        if '%' in quantity: quantity = "1"  # 百分比直接重置为1，不再置空，因为数量通常都有
+        if '-' in quantity: quantity = quantity.replace('-', '')
+
+        # 2. 金额/单价负数处理
+        if '-' in total_amount:
+            if len(data_list) > 1:
+                continue
+            else:
+                total_amount = total_amount.replace('-', '')
+        if '-' in unit_price: unit_price = unit_price.replace('-', '')
+
+        # 3. 单位清洗 (保持原逻辑，去数字)
+        if '￥' in unit or '¥' in unit or any(c.isdigit() for c in unit):
+            unit = ""
+
+        # 4. 【核心升级】逻辑纠错：防范数量=单价/合计
+        try:
+            q_val = float(quantity) if quantity else 0
+            p_val = float(unit_price) if unit_price else 0
+            t_val = float(total_amount) if total_amount else 0
+
+            # A. 数量和单价相等？(receipt_10, receipt_24)
+            # 如果 数量 > 1 且 数量 == 单价，这在非巧合下几乎不可能，判定为抓错
+            if q_val > 1.01 and abs(q_val - p_val) < 0.01:
+                quantity = "1"
+                q_val = 1
+
+            # B. 数量和总价相等？(receipt_24)
+            if q_val > 1.01 and abs(q_val - t_val) < 0.01:
+                quantity = "1"
+                q_val = 1
+
+            # C. 数量大得离谱？(receipt_50)
+            # 规则：如果不含"kg","克","升","吨"，且数量 > 5000，视为抓到了金额
+            valid_large_units = ["kg", "克", "升", "吨", "g", "ml", "l"]
+            is_large_unit = any(u in unit.lower() for u in valid_large_units)
+            if q_val > 5000 and not is_large_unit:
+                quantity = "1"
+                q_val = 1
+
+            # D. 数量/单价 颠倒 (针对加油发票)
+            # 规则不变：液体/升单位，数量 < 单价 (如 50 < 7 不可能)，则交换
+            is_liquid = "升" in unit or "汽油" in item_name or "柴油" in item_name
+            if is_liquid and q_val > 0 and p_val > 0:
+                if q_val < p_val and q_val < 20 and p_val > 20:
+                    quantity, unit_price = unit_price, quantity
+
+        except:
+            pass
+
+        # 最后的兜底：如果数量为空，补1
+        if not quantity: quantity = "1"
+
+        # 5. 去重
+        fingerprint = f"{item_name}-{quantity}-{unit_price}"
+        if fingerprint in seen_items: continue
+        seen_items.add(fingerprint)
+
+        processed_items.append({
+            "filename": filename,
+            "item_name": item_name,
+            "quantity": quantity,
+            "unit": unit,
+            "unit_price": unit_price,
+            "total_amount": total_amount,
+            "processing_time": duration
+        })
+
+    if not processed_items:
+        return [{
+            "filename": filename,
+            "item_name": "FILTERED_OUT",
+            "quantity": "", "unit": "", "unit_price": "", "total_amount": "",
+            "processing_time": duration
+        }]
+
+    return processed_items
+
+
+def main():
+    if not os.path.exists(IMAGE_FOLDER): return
+    files = [f for f in os.listdir(IMAGE_FOLDER) if f.lower().endswith(('.png', '.jpg', '.jpeg'))]
+    files.sort(key=natural_sort_key)
+
+    print(f"🚀 开始并发处理 {len(files)} 张图片 | v11.0 数量纠错版")
+
+    results = []
+
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+        future_to_file = {executor.submit(process_single_file, f): f for f in files}
+
+        for future in tqdm(as_completed(future_to_file), total=len(files)):
+            try:
+                data = future.result()
+                if data:
+                    results.extend(data)
+            except Exception as e:
+                print(f"线程异常: {e}")
+
+    print("正在整理最终结果...")
+    results.sort(key=lambda x: natural_sort_key(x['filename']))
+
+    with open(OUTPUT_FILE, 'w', encoding='utf-8') as f:
+        json.dump(results, f, ensure_ascii=False, indent=4)
+
+    print(f"✅ 完成！结果已保存至 {OUTPUT_FILE}")
+
+
+if __name__ == "__main__":
+    main()
